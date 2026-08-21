@@ -1,0 +1,38 @@
+[
+  {
+    "feed_id": "atlfed_gdpnow",
+    "provider": "atlanta_fed",
+    "url": "https://www.atlantafed.org/rss/GDPNow",
+    "type": "macro_narrative",
+    "parser": "gdpnow",
+    "main_group": "us_growth_nowcast",
+    "active": true
+  },
+  {
+    "feed_id": "sec_press_releases",
+    "provider": "sec",
+    "url": "https://www.sec.gov/news/pressreleases.rss",
+    "type": "regulatory_press_release",
+    "parser": "plain",
+    "main_group": "us_regulation",
+    "active": true
+  },
+  {
+    "feed_id": "fed_press_all",
+    "provider": "federal_reserve",
+    "url": "https://www.federalreserve.gov/feeds/press_all.xml",
+    "type": "central_bank_press_release",
+    "parser": "plain",
+    "main_group": "us_monetary_policy",
+    "active": true
+  },
+  {
+    "feed_id": "cftc_press_releases",
+    "provider": "cftc",
+    "url": "https://www.cftc.gov/RSS/RSSGP/rssgp.xml",
+    "type": "regulatory_press_release",
+    "parser": "plain",
+    "main_group": "us_derivatives_regulation",
+    "active": true
+  }
+]
