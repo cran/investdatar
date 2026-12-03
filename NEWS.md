@@ -1,3 +1,47 @@
+# investdatar 0.1.8
+
+- Shipped a generic Investdatar agent skill documenting the public catalog,
+  cache readers, and sync-log APIs. An optional read-only Model Context
+  Protocol adapter is available separately from the source repository.
+
+# investdatar 0.1.7
+
+- Added advisory endpoint access metadata and runtime YAML overrides for
+  mainland China, VPN egress, and Hong Kong.
+
+- Added World Bank quarterly external debt and bounded UN Comtrade public
+  preview syncs. Added Asian Development Bank bilateral exports, OECD
+  manufacturing confidence, and IMF reserve-currency shares to the SDMX seed.
+
+- Added opt-in registry sync for Bank of Japan call rates and Tankan,
+  Hong Kong Monetary Authority daily funding statistics, FDIC BankFind
+  quarterly financials, and U.S. Census monthly goods trade.
+
+- Added New York Fed markets data, ALFRED observation vintages, Office of
+  Financial Research monitor series, Treasury International Capital data,
+  and selected public SEC Form N-PORT holdings filings.
+- Expanded the SDMX seed registry with BIS global liquidity and credit
+  indicators and ECB bank lending and deposits.
+
+- Added a package-owned, provider-neutral instrument catalog with stable
+  consumer identities, intended provider routing, explicit taxonomy, and
+  catalog-to-Yahoo-registry validation. Yahoo fallback mappings are validated
+  projections; the Yahoo Finance registry remains the sync authority.
+- Extended the catalog with a separate four-hour OKX perpetual universe and
+  richer Yahoo asset, calendar, and audit metadata. Historical OKX candle
+  repairs use safe millisecond cursors without requiring an unreleased adapter.
+- Added read-only Yahoo overlap audits and a CNH diagnostic. Added an explicit,
+  approval-gated CSI 300 repair with dry-run, backup, and audit logging.
+- Added bounded, opt-in Yahoo degraded-cache outcomes, validated runtime
+  registry defaults, and expanded registered Yahoo coverage. Provider
+  unavailability stays distinct from a cache integrity finding.
+- Hardened FRED requests against transient empty responses, preserved explicit
+  API query parameters, and retained HTTP error status in batch summaries.
+- Corrected RSS item identity and insertion counts, and added fetched, local,
+  and inserted publication-date reporting to feed results.
+- Updated Treasury annual rate feed URLs and fixed the OECD observation
+  query parameter.
+
 # investdatar 0.1.5
 
 - Added optional monthly partitioned OKX and Binance candle storage with

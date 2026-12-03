@@ -29,14 +29,17 @@ test_that("sync_local_fred_data uses mocked provider functions", {
 })
 
 test_that("get_source_data_fred errors when available series returns empty observations", {
+  attempts <- 0L
   expect_error(
     testthat::with_mocked_bindings(
       .get_api_config = function(source, config = NULL) {
         list(api_key = "key", url = "https://api.stlouisfed.org/fred/series", mode = "json")
       },
-      .fetch_fred_json = function(url) {
+      .fetch_fred_json = function(url, query = NULL) {
+        attempts <<- attempts + 1L
         list(observations = data.table::data.table())
       },
+      .fred_empty_observation_retry_delay = function(...) 0,
       get_source_metadata_fred = function(series_id, config = NULL) {
         list(
           title = "Available test series",
@@ -50,8 +53,172 @@ test_that("get_source_data_fred errors when available series returns empty obser
       investdatar::get_source_data_fred("SUBLPDCILTLNQ"),
       .package = "investdatar"
     ),
-    "zero rows for available series"
+    class = "investdatar_fred_empty_observations_error"
   )
+  expect_equal(attempts, 3L)
+})
+
+test_that("get_source_data_fred retries transient empty observations for available series", {
+  attempts <- 0L
+  out <- testthat::with_mocked_bindings(
+    .get_api_config = function(source, config = NULL) {
+      list(api_key = "key", url = "https://api.stlouisfed.org/fred/series", mode = "json")
+    },
+    .fetch_fred_json = function(url, query = NULL) {
+      attempts <<- attempts + 1L
+      if (attempts == 1L) return(list(observations = data.table::data.table()))
+      list(observations = data.table::data.table(date = "2026-08-20", value = "12.5"))
+    },
+    get_source_metadata_fred = function(series_id, config = NULL) {
+      list(start = "1990-01-01", end = "2026-08-20")
+    },
+    .fred_empty_observation_retry_delay = function(...) 0,
+    investdatar::get_source_data_fred("WLRRAA"),
+    .package = "investdatar"
+  )
+
+  expect_equal(attempts, 2L)
+  expect_equal(out$date, as.Date("2026-08-20"))
+  expect_equal(out$value, 12.5)
+})
+
+test_that("FRED JSON fetch reports HTTP and API error details", {
+  fetch <- getFromNamespace(".fetch_fred_json", "investdatar")
+  error <- testthat::with_mocked_bindings(
+    .http_request = function(...) {
+      list(
+        status_code = 400L,
+        headers = list(),
+        content = charToRaw('{"error_code":400,"error_message":"Bad API key"}'),
+        url = "https://api.stlouisfed.org/fred/series/observations"
+      )
+    },
+    tryCatch(fetch("https://api.stlouisfed.org/fred/series/observations"), error = identity),
+    .package = "investdatar"
+  )
+
+  expect_s3_class(error, "investdatar_fred_api_error")
+  expect_equal(error$status_code, 400L)
+  expect_equal(error$error_code, 400L)
+  expect_equal(error$error_message, "Bad API key")
+  expect_match(conditionMessage(error), "HTTP status 400")
+  expect_match(conditionMessage(error), "FRED error_code 400")
+})
+
+test_that("FRED JSON fetch retains successful HTTP status", {
+  fetch <- getFromNamespace(".fetch_fred_json", "investdatar")
+  out <- testthat::with_mocked_bindings(
+    .http_request = function(...) {
+      list(
+        status_code = 200L,
+        headers = list(),
+        content = charToRaw('{"observations":[]}'),
+        url = "https://api.stlouisfed.org/fred/series/observations"
+      )
+    },
+    fetch("https://api.stlouisfed.org/fred/series/observations"),
+    .package = "investdatar"
+  )
+
+  expect_equal(attr(out, "investdatar_http_status"), 200L)
+})
+
+test_that("FRED endpoints pass required parameters through explicit query lists", {
+  calls <- list()
+  config <- list(
+    api_key = "12345678901234567890123456789012",
+    url = "https://api.stlouisfed.org/fred/series",
+    mode = "json"
+  )
+  testthat::with_mocked_bindings(
+    .fetch_fred_json = function(url, query = NULL) {
+      calls[[length(calls) + 1L]] <<- list(url = url, query = query)
+      if (grepl("/observations$", url)) {
+        return(list(observations = data.table::data.table(date = "2026-08-20", value = "1")))
+      }
+      list(seriess = list(
+        title = "Test series", observation_start = "2000-01-01",
+        observation_end = "2026-08-20", frequency = "Daily", units = "Units",
+        seasonal_adjustment = "Not Seasonally Adjusted", last_updated = "2026-08-20 12:00:00"
+      ))
+    },
+    {
+      investdatar::get_source_data_fred("TEST", config = config)
+      investdatar::get_source_metadata_fred("TEST", config = config)
+      investdatar::get_source_utime_fred("TEST", config = config, from_server = TRUE)
+    },
+    .package = "investdatar"
+  )
+
+  expected_query <- list(
+    series_id = "TEST", api_key = config$api_key, file_type = "json"
+  )
+  expect_equal(length(calls), 3L)
+  expect_equal(calls[[1L]]$url, "https://api.stlouisfed.org/fred/series/observations")
+  expect_equal(calls[[2L]]$url, "https://api.stlouisfed.org/fred/series")
+  expect_equal(calls[[3L]]$url, "https://api.stlouisfed.org/fred/series")
+  expect_true(all(vapply(calls, function(call) identical(call$query, expected_query), logical(1))))
+  expect_true(all(!grepl("\\?", vapply(calls, `[[`, character(1), "url"))))
+})
+
+test_that("empty FRED retries never overwrite an existing local cache", {
+  local_dir <- withr::local_tempdir()
+  local_file <- file.path(local_dir, "WOLCL.rds")
+  existing <- data.table::data.table(date = as.Date("2026-08-19"), value = 99)
+  saveRDS(existing, local_file)
+
+  expect_error(
+    testthat::with_mocked_bindings(
+      get_source_utime_fred = function(...) as.POSIXct("2026-08-20", tz = "UTC"),
+      .get_api_config = function(source, config = NULL) {
+        list(api_key = "key", url = "https://api.stlouisfed.org/fred/series", mode = "json")
+      },
+      .fetch_fred_json = function(...) list(observations = data.table::data.table()),
+      get_source_metadata_fred = function(...) list(start = "2000-01-01", end = "2026-08-20"),
+      .fred_empty_observation_retry_delay = function(...) 0,
+      investdatar::sync_local_fred_data("WOLCL", local_path = local_dir),
+      .package = "investdatar"
+    ),
+    class = "investdatar_fred_empty_observations_error"
+  )
+  expect_equal(readRDS(local_file), existing)
+})
+
+test_that("exhausted FRED empty-observation retries remain a batch failure", {
+  summary_dt <- testthat::with_mocked_bindings(
+    get_source_utime_fred = function(...) as.POSIXct("2026-08-20", tz = "UTC"),
+    .get_api_config = function(source, config = NULL) {
+      list(api_key = "key", url = "https://api.stlouisfed.org/fred/series", mode = "json")
+    },
+    .fetch_fred_json = function(...) list(observations = data.table::data.table()),
+    get_source_metadata_fred = function(...) list(start = "2000-01-01", end = "2026-08-20"),
+    .fred_empty_observation_retry_delay = function(...) 0,
+    investdatar::sync_all_fred_registry_data(
+      registry = data.table::data.table(series_id = "WMBSEC"),
+      local_path = withr::local_tempdir()
+    ),
+    .package = "investdatar"
+  )
+
+  expect_equal(summary_dt$status, "error")
+  expect_false(investdatar::is_sync_run_successful(list(summary = summary_dt)))
+  expect_match(summary_dt$error, "zero rows for available series")
+})
+
+test_that("FRED API errors retain HTTP status in registry batch summaries", {
+  new_fred_error <- getFromNamespace(".new_fred_api_error", "investdatar")
+  summary_dt <- testthat::with_mocked_bindings(
+    sync_local_fred_data = function(...) stop(new_fred_error(400L, 400L, "Bad API key")),
+    investdatar::sync_all_fred_registry_data(
+      registry = data.table::data.table(series_id = "WLEMUINDXD"),
+      local_path = withr::local_tempdir()
+    ),
+    .package = "investdatar"
+  )
+
+  expect_equal(summary_dt$status, "error")
+  expect_equal(summary_dt$error_class, "investdatar_fred_api_error")
+  expect_equal(summary_dt$http_status, 400L)
 })
 
 test_that("sync_local_okx_candle supports mocked latest and history fetches", {
@@ -101,6 +268,38 @@ test_that("sync_local_okx_candle supports mocked latest and history fetches", {
   expect_true(res_hist$updated)
   expect_equal(nrow(local_dt), 4L)
   expect_equal(local_dt$datetime[[1]], as.POSIXct("2026-03-25 16:00:00", tz = "UTC"))
+})
+
+test_that("historical OKX candles use exact modern millisecond cursors", {
+  response <- list(
+    code = "0",
+    msg = "",
+    data = matrix(c(
+      "1768464000000", "100", "110", "90", "105", "10", "10", "1000", "1",
+      "1768449600000", "99", "109", "89", "104", "9", "9", "900", "0"
+    ), nrow = 2L, byrow = TRUE)
+  )
+
+  dt <- testthat::with_mocked_bindings(
+    .http_get_json = function(url, query = NULL, ...) {
+      expect_equal(url, "https://www.okx.com/api/v5/market/history-candles")
+      expect_equal(query$instId, "BTC-USDT-SWAP")
+      expect_equal(query$bar, "4H")
+      expect_equal(query$after, "1768464000000")
+      expect_equal(query$limit, 300L)
+      response
+    },
+    investdatar::get_source_hist_data_okx_candle(
+      "BTC-USDT-SWAP", "4H",
+      before = as.POSIXct("2026-01-15 08:00:00", tz = "UTC"),
+      limit = 300L
+    ),
+    .package = "investdatar"
+  )
+
+  expect_equal(nrow(dt), 1L)
+  expect_equal(dt$datetime[[1L]], as.POSIXct("2026-01-15 08:00:00", tz = "UTC"))
+  expect_equal(dt$close[[1L]], 105)
 })
 
 test_that("sync_local_okx_candle uses default okx config when config is omitted", {
@@ -176,6 +375,38 @@ test_that("repair_local_okx_candle_gaps fetches multiple pages and writes once",
   expect_true(res$updated)
   expect_equal(calls$before, c("1770000000", "1770014400"))
   expect_equal(nrow(local_dt), 2L)
+})
+
+test_that("repair_local_okx_candle_gaps accepts modern UTC date-time cursors", {
+  local_dir <- withr::local_tempdir()
+  cursor <- as.POSIXct("2026-01-15 08:00:00", tz = "UTC")
+  captured_before <- NULL
+
+  res <- testthat::with_mocked_bindings(
+    get_source_hist_data_okx_candle = function(inst_id, bar, before = NULL, limit = 100L, config, tz = "UTC") {
+      captured_before <<- before
+      data.table::data.table(
+        source = "okx",
+        symbol = inst_id,
+        interval = bar,
+        datetime = cursor - 4 * 60 * 60,
+        date = as.Date(cursor - 4 * 60 * 60),
+        open = 1,
+        high = 2,
+        low = 0.5,
+        close = 1.5,
+        volume = 10,
+        confirm = 1L
+      )
+    },
+    investdatar::repair_local_okx_candle_gaps(
+      "BTC-USDT-SWAP", "4H", before = cursor, config = list(), local_path = local_dir, limit = 300L
+    ),
+    .package = "investdatar"
+  )
+
+  expect_true(res$updated)
+  expect_identical(captured_before, cursor)
 })
 
 test_that("sync_local_binance_klines writes data under the binance local layout", {
@@ -556,7 +787,15 @@ test_that("Eastmoney fallback is explicit and returns standardized CSI 300 bars"
     "2026-07-27,4656.03,4702.43,4702.52,4615.53,204786941"
   )))
   dt <- testthat::with_mocked_bindings(
-    .http_get_json = function(...) payload,
+    .http_get_json = function(url, query = NULL, headers = character(), max_attempts, ...) {
+      expect_equal(url, "https://push2his.eastmoney.com/api/qt/stock/kline/get")
+      expect_equal(query$secid, "1.000300")
+      expect_equal(query$klt, "101")
+      expect_equal(headers[["Referer"]], "https://quote.eastmoney.com/")
+      expect_match(headers[["User-Agent"]], "investdatar Eastmoney")
+      expect_equal(max_attempts, 5L)
+      payload
+    },
     investdatar:::.fetch_eastmoney_ohlc("1.000300", "000300.SS", "2026-07-24", "2026-07-27"),
     .package = "investdatar"
   )
@@ -564,6 +803,49 @@ test_that("Eastmoney fallback is explicit and returns standardized CSI 300 bars"
   expect_equal(dt$source, c("eastmoney", "eastmoney"))
   expect_equal(dt$date, as.Date(c("2026-07-24", "2026-07-27")))
   expect_equal(dt$close, c(4649.19, 4702.43))
+})
+
+test_that("Eastmoney transport exhaustion returns retry guidance", {
+  transport_error <- structure(
+    list(message = "Empty reply from server", call = NULL, attempts = 5L),
+    class = c("investdatar_http_transport_error", "error", "condition")
+  )
+  error <- tryCatch(
+    testthat::with_mocked_bindings(
+      .http_get_json = function(...) stop(transport_error),
+      investdatar:::.fetch_eastmoney_ohlc("1.000300", "000300.SS", "2026-07-24", "2026-07-27"),
+      .package = "investdatar"
+    ),
+    error = function(e) e
+  )
+
+  expect_s3_class(error, "investdatar_eastmoney_transient_error")
+  expect_equal(error$retry_after_seconds, 60L)
+  expect_match(conditionMessage(error), "retry after 60 seconds")
+})
+
+test_that("Eastmoney transport exhaustion preserves Yahoo fetch failure", {
+  transient_error <- structure(
+    list(message = "retry after 60 seconds", call = NULL, retry_after_seconds = 60L),
+    class = c("investdatar_eastmoney_transient_error", "error", "condition")
+  )
+  error <- tryCatch(
+    testthat::with_mocked_bindings(
+      .quantmod_get_symbols = function(...) stop("Yahoo primary failed"),
+      .fetch_yahoo_chart_range_ohlc = function(...) stop("Yahoo chart fallback failed"),
+      .fetch_eastmoney_ohlc = function(...) stop(transient_error),
+      investdatar::fetch_quantmod_OHLC(
+        "000300.SS", from = "2026-07-24", to = "2026-07-27",
+        retry_delay_seconds = 0, fallback_source = "eastmoney", fallback_ticker = "1.000300"
+      ),
+      .package = "investdatar"
+    ),
+    error = function(e) e
+  )
+
+  expect_s3_class(error, "investdatar_quantmod_error")
+  expect_s3_class(error$parent, "investdatar_eastmoney_transient_error")
+  expect_match(conditionMessage(error), "retry after 60 seconds")
 })
 
 test_that("fetch_quantmod_OHLC reports when an explicit fallback was used", {

@@ -15,12 +15,21 @@ workflow for:
 Supported providers currently include:
 
 - FRED
+- ALFRED point-in-time macro vintages
+- New York Fed repo operations, SOFR distributions, and primary dealer statistics
+- Office of Financial Research funding and hedge fund monitor series
+- Bank of Japan overnight call rates and Tankan business conditions
+- Hong Kong Monetary Authority daily monetary base and interbank liquidity
+- FDIC BankFind quarterly bank financials
+- U.S. Census monthly goods trade by partner and Harmonized System code
 - World Bank via `wbstats`
 - U.S. Treasury raw daily rates
 - CFTC TFF, Disaggregated, and Legacy positioning
 - U.S. Treasury Fiscal Data
+- U.S. Treasury International Capital monthly long-term securities data
 - U.S. Energy Information Administration fundamentals
 - SEC EDGAR submissions, XBRL Company Facts and Frames, selected filing documents, and optional bulk archives
+- Selected public SEC Form N-PORT holdings filings
 - registry-driven SDMX data from ECB, OECD, BIS, Eurostat, and IMF endpoints
 - direct BLS labor, BEA regional, and Census Economic Indicators series
 - RSS narrative feeds
@@ -46,6 +55,96 @@ Development versions are available through GitHub. Use CRAN releases when
 available.
 
 ## Configuration
+
+The research adapters can run independently using their packaged seeds.
+The existing SDMX seed also includes BIS global liquidity and ECB bank lending.
+Copy new SDMX entries into an existing external registry to enable them there.
+
+```r
+sync_all_nyfed_registry_data()
+sync_all_alfred_registry_data()
+get_local_alfred_data("PAYEMS", as_of = "2025-01-15")
+sync_all_ofr_registry_data()
+sync_local_tic_data()
+sync_local_sec_nport_data("861929", "0001410368-26-064978")
+```
+
+New York Fed batch sync defaults to a 30-day window. Dealer reporting dates,
+SOFR effective dates, and repo operation dates are observation dates. Retained
+provider timestamps, when present, describe the source's publication or update
+timing. ALFRED uses the FRED API key and preserves inclusive real-time
+validity dates. An `as_of` date has day-level resolution.
+TIC reads the Treasury's monthly CSLT ZIP once per call and caches only the
+selected series. It describes long-term securities and uses the reported
+counterparty country, which can reflect a custodian. N-PORT sync is opt-in by
+filing accession and preserves original and amended filings separately.
+It returns selected as-filed fields for public disclosures.
+Review each provider's terms before redistributing cached data.
+
+Four additional registry syncs are available on demand:
+
+```r
+sync_all_boj_registry_data()
+sync_all_hkma_registry_data()
+sync_all_fdic_registry_data()
+sync_all_census_trade_registry_data()
+```
+
+The packaged BOJ seed tracks Tankan actuals and the daily overnight call
+rate. HKMA defaults to a recent 90-day window. BankFind caches quarterly
+assets, deposits, and equity capital by FDIC certificate in thousands of
+U.S. dollars. A certificate identifies a reporting institution, and the
+cache does not splice predecessor banks across mergers. Census trade shares
+the Census API key and uses a separate `CensusTrade.data_path`. It records
+monthly general imports and total exports in nominal U.S. dollars. Keep
+product codes tied to their reporting classification when comparing over time.
+
+World Bank Quarterly External Debt Statistics (QEDS) and UN Comtrade have
+separate opt-in registries:
+
+```r
+sync_all_qeds_registry_data()
+sync_all_comtrade_registry_data()
+```
+
+QEDS supports source 22 (SDDS) and source 23 (GDDS). The seed uses source
+22 for Philippine total, general-government, and short-term external debt.
+UN Comtrade uses the keyless public preview and requests one exact bilateral
+goods aggregate per period. It retains the reported HS edition and limits each
+series request to 20 periods. Review classification changes before comparing
+the same product code over long periods.
+
+The packaged SDMX registry also includes ADB Philippine exports to four
+partners, IMF COFER global currency shares, and OECD manufacturing business
+confidence. Existing external registries need the corresponding seed records.
+The COFER seed preserves reported shares in percent and starts at 2000-Q1.
+Some runtimes need an updated CA bundle for the IMF endpoint. The OECD seed
+is inactive by default. Verify direct access from your sync environment
+before opting in.
+
+Use `get_endpoint_access()` to read advisory endpoint access settings for
+mainland China, VPN egress, and Hong Kong. Values are `allowed`, `restricted`,
+or `unknown`. Override individual fields in the top-level `EndpointAccess`
+mapping of the runtime YAML. For example, `sdmx.oecd` defaults to
+`vpn: restricted` based on the OECD Data Explorer's "API best practices"
+guidance.
+These settings do not change Investdatar sync or network routing.
+
+For agent-assisted cache inspection, the package includes a generic skill:
+
+```r
+system.file("agent-skills", "investdatar", "SKILL.md", package = "investdatar")
+```
+
+Use that directory with an Agent Skills-compatible client. Installation of
+the R package does not register the skill or start any services. An optional,
+read-only MCP adapter is available separately under `agents/mcp/` in the
+source repository; it is not part of the CRAN package.
+
+From a source checkout, `Rscript scripts/edit_endpoint_access.R list` shows
+the effective settings. Use `set ID FIELD VALUE` to add an override or
+`reset ID FIELD` to restore the packaged value. The script uses
+`INVESTDATAR_CONFIG` and requires the updated Investdatar package.
 
 Users should define `INVESTDATAR_CONFIG` in their `.Renviron` file. It must
 point to a YAML file. A minimal example is shipped with the package at
@@ -295,7 +394,7 @@ only when valid local bars already establish the instrument's history, so a
 newly listed instrument is not rejected merely for lacking earlier data.
 Isolated non-finite bars are dropped rather than being allowed to overwrite a
 valid local bar; materially short windows are still rejected.
-The shipped 58-symbol seed registry is
+The shipped 72-symbol seed registry is
 `inst/extdata/config/YahooFinance_ticker_registry.json`; copy it into the
 configured runtime path when initializing a local registry. Prefer the
 deterministic bootstrap below: it creates an absent runtime registry from the
@@ -312,6 +411,15 @@ When validation fails, restore the required fallback entries from the tracked
 seed. Alternatively, first back up the existing runtime JSON file, remove it,
 and run `bootstrap_yahoofinance_registry()` to recreate it. The default Yahoo
 registry batch sync performs this validation before making provider requests.
+
+For the two configured Eastmoney-backed instruments, `CNH=X` and `000300.SS`,
+the registry may explicitly opt into a bounded `degraded_cache` outcome with
+`degraded_cache_enabled: true` and `degraded_cache_max_staleness_days`. This
+outcome is used only when both fresh providers fail and the local completed OHLC
+cache is finite, within its calendar cutoff and staleness limit, and has no
+unresolved integrity finding. It never writes or repairs cache rows. All other
+symbols, and any missing, invalid, stale, or integrity-failed cache, remain hard
+failures.
 
 For a known Yahoo-only failure, a registry row can opt into an explicit,
 provenance-preserving fallback rather than silently substituting data:
@@ -332,6 +440,94 @@ also try Yahoo's chart-range endpoint and report
 succeeds. The external fallback is limited to declared rows; it never replaces
 a finite local Yahoo bar and all other symbols continue to use Yahoo through
 `quantmod`.
+
+Eastmoney's historical-kline host can intermittently close a connection before
+returning HTTP headers. Its fallback uses five TLS-verified, bounded transport
+attempts with source-compatible headers. If those attempts are exhausted,
+Investdatar returns a typed transient error recommending a retry after 60
+seconds; the ticker remains a failed batch entry rather than being reported as
+successfully synchronized.
+
+Some package-maintained Yahoo entries are marked `required: true` in the seed.
+An existing runtime registry must retain those ticker rows, in addition to the
+declared fallback mappings; validation fails before sync if they are missing.
+This keeps maintained dependency data in the normal Yahoo sync workflow while
+still allowing additional runtime-only ticker rows.
+
+## Instrument Catalog
+
+`get_instrument_catalog()` returns a package-owned, versioned catalog of
+factual instrument metadata for downstream consumers. It currently includes
+SPY, TLT, GLD, EUR/USD, BTC/USD, EEM, HYG, USO, plus the Yahoo fallback-backed
+USD/CNH and CSI 300 mappings, and a separate six-instrument 4-hour OKX
+perpetual-swap subset. The catalog includes stable
+`instrument_id` and `canonical_symbol` fields, market taxonomy, quote currency,
+market calendar, provider identifiers, intended primary routing, fallback
+sources, intervals, and active status. It does not include editorial, ranking,
+simulation, strategy, or execution fields. Batch 3 adds Treasury yields and
+U.S., European, Japanese, and Hong Kong indices. Batch 4 adds CME and ICE
+continuous futures for Treasury notes, crude oil, gold, silver, and copper.
+
+The catalog accepts legacy schema `1.0.0` records and provides schema `1.1.0`
+normalization through `normalize_instrument_catalog()`. In schema 1.1.0,
+`market_calendar` means only the completed-bar session calendar; legacy
+MIC-like values such as `XNYS` are calendar aliases, not venue metadata.
+`primary_listing_mic` is a separate nullable venue field, `quote_unit` is
+required, and `audit_profile` explicitly controls tolerance, volume semantics,
+and completion rules. The dedicated `ICE_DXY` calendar treats DXY as a weekday
+index with only observed New Year and Christmas holidays; it is not an equity
+or generic FX calendar. `primary_listing_mic` remains null for indices, yields,
+and continuous futures because it is venue provenance, not a completed-bar
+calendar. Yahoo futures symbols are provider-defined continuous series, not
+deliverable contracts; their roll treatment and volume semantics are explicit
+in `continuous_contract`. `DX-Y.NYB` is mapped to the ICE U.S. Dollar Index
+(`DXY`) with Yahoo retained only as its provider identifier; Yahoo chart
+metadata is not treated as the benchmark authority.
+
+The read-only Yahoo overlap audit distinguishes provider availability from
+cache integrity. A window with no usable Yahoo rows emits one availability
+finding and does not infer missing or invalid cache data. For `000300.SS` and
+`CNH=X`, an Eastmoney comparison is attempted under `fallback_corroboration =
+"on_issue"`; a successful comparison can expose actual integrity differences,
+while failure of both sources produces `audit_incomplete_provider_unavailable`
+with both provider errors. Normal synchronization remains strict and still
+reports a failed Yahoo/Eastmoney chain as a provider failure.
+
+```r
+catalog <- get_instrument_catalog()
+validate_instrument_catalog()
+
+# Refined schema 1.1.0 view; provider identifiers and sync behavior are unchanged.
+catalog_1_1 <- normalize_instrument_catalog()
+
+# Provider-neutral 4H linear USDT-margined perpetual swaps.
+okx_perpetuals <- get_okx_perpetual_catalog()
+validate_okx_perpetual_catalog(
+  local_path = "~/Documents/2025/_2025-06-17_Crypto_Data/okx"
+)
+```
+
+`canonical_symbol` is a consumer identity, not a provider query. Current Yahoo
+local-cache access and synchronization resolve through
+`provider_identifiers$yahoo`; it must not be passed directly to
+`get_completed_local_quantmod_OHLC()`. `primary_source` is intended routing
+metadata. Actual row-level provenance is the `source` value recorded by the
+synchronization result. The Yahoo Finance registry remains the sync authority.
+Catalog validation requires every Yahoo-backed instrument to exist in that
+registry and checks catalog fallback projections against its configured fallback
+declarations. Every fallback object has exactly `provider` and `symbol` fields;
+provider/symbol pairs are unique and ordered lexicographically.
+
+`get_okx_perpetual_catalog()` returns the 4-hour OKX perpetual catalog entries,
+currently BTC, ETH, SOL, BNB, XRP, and DOGE against USDT. Their
+`provider_identifiers$okx` values resolve local cache filenames;
+their `canonical_symbol` values are consumer identities. Contract metadata is
+the current OKX public-instruments specification: `contract_size`,
+`quantity_step`, `settlement_currency`, and
+`contract_structure = "linear_usdt_margined_perpetual"`. Supplying
+`local_path` to `validate_okx_perpetual_catalog()` requires every active entry
+to have a non-empty cache with a finite completed OHLC row. Normal OKX
+ingestion continues to exclude unconfirmed (`confirm != 1`) candles.
 
 Daily Yahoo OHLC cache rows dated on the current UTC date are provisional even
 when open, high, low, close, and volume are finite. Source timestamps and cache

@@ -114,15 +114,55 @@
   )
 }
 
-.fetch_eastmoney_ohlc <- function(ticker, label, from, to) {
-  payload <- .http_get_json(
-    "https://push2his.eastmoney.com/api/qt/stock/kline/get",
-    query = list(
-      secid = ticker, klt = "101", fqt = "0",
-      beg = format(as.Date(from), "%Y%m%d"), end = format(as.Date(to), "%Y%m%d"),
-      fields1 = "f1,f2,f3,f4,f5,f6",
-      fields2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
-    )
+.eastmoney_kline_headers <- function() {
+  c(
+    "Accept" = "application/json, text/plain, */*",
+    "Accept-Language" = "en-US,en;q=0.9",
+    "Referer" = "https://quote.eastmoney.com/",
+    "User-Agent" = "Mozilla/5.0 (compatible; investdatar Eastmoney fallback)"
+  )
+}
+
+.new_eastmoney_transient_error <- function(parent, ticker, retry_after_seconds = 60L) {
+  attempts <- parent$attempts %||% NA_integer_
+  structure(
+    list(
+      message = paste0(
+        "Eastmoney daily-kline transport failed for ", ticker,
+        if (!is.na(attempts)) paste0(" after ", attempts, " attempt(s)") else "",
+        ". The endpoint closed the connection before a response; retry after ",
+        retry_after_seconds, " seconds."
+      ),
+      call = NULL,
+      ticker = ticker,
+      attempts = attempts,
+      retry_after_seconds = as.integer(retry_after_seconds),
+      parent = parent
+    ),
+    class = c("investdatar_eastmoney_transient_error", "error", "condition")
+  )
+}
+
+.fetch_eastmoney_ohlc <- function(ticker, label, from, to, max_attempts = 5L) {
+  payload <- tryCatch(
+    .http_get_json(
+      "https://push2his.eastmoney.com/api/qt/stock/kline/get",
+      query = list(
+        secid = ticker, klt = "101", fqt = "0",
+        beg = format(as.Date(from), "%Y%m%d"), end = format(as.Date(to), "%Y%m%d"),
+        fields1 = "f1,f2,f3,f4,f5,f6",
+        fields2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
+      ),
+      headers = .eastmoney_kline_headers(),
+      max_attempts = max_attempts
+    ),
+    error = function(e) {
+      transient_status <- !is.null(e$status_code) && e$status_code %in% c(408L, 425L, 429L, 500L, 502L, 503L, 504L)
+      if (inherits(e, "investdatar_http_transport_error") || transient_status) {
+        stop(.new_eastmoney_transient_error(e, ticker))
+      }
+      stop(e)
+    }
   )
   klines <- payload$data$klines
   if (is.null(klines) || length(klines) == 0L) {
@@ -312,7 +352,12 @@ fetch_quantmod_OHLC <- function(ticker, label = ticker, from, to, src = "yahoo",
     }
     last_error <- fallback
   }
-  stop(.new_quantmod_error(ticker, src, max_attempts, last_error))
+  fetch_error <- .new_quantmod_error(ticker, src, max_attempts, last_error)
+  fetch_error$primary_error_class <- primary_error_class
+  fetch_error$fallback_error_class <- if (!is.null(fallback_source)) {
+    class(last_error)[[1L]]
+  } else NA_character_
+  stop(fetch_error)
 }
 
 .quantmod_local_filename <- function(label, src = "yahoo", interval = "1d") {
@@ -341,6 +386,116 @@ fetch_quantmod_OHLC <- function(ticker, label = ticker, from, to, src = "yahoo",
   valid <- .quantmod_complete_ohlc_rows(dt)
   if (length(valid) != nrow(dt) || !any(valid)) return(as.Date(NA))
   max(dt$date[valid], na.rm = TRUE)
+}
+
+.yahoo_degraded_cache_policy <- function(registry_row) {
+  enabled <- "degraded_cache_enabled" %in% names(registry_row) &&
+    isTRUE(as.logical(registry_row$degraded_cache_enabled[[1L]]))
+  max_days <- if ("degraded_cache_max_staleness_days" %in% names(registry_row)) {
+    suppressWarnings(as.numeric(registry_row$degraded_cache_max_staleness_days[[1L]]))
+  } else {
+    NA_real_
+  }
+  fallback <- if ("fallback_source" %in% names(registry_row)) {
+    tolower(as.character(registry_row$fallback_source[[1L]]))
+  } else {
+    NA_character_
+  }
+  list(
+    enabled = isTRUE(enabled) && identical(fallback, "eastmoney") &&
+      is.finite(max_days) && max_days >= 0,
+    max_staleness_days = max_days
+  )
+}
+
+.yahoo_degraded_cache_calendar <- function(ticker) {
+  catalog <- tryCatch(get_instrument_catalog(), error = function(e) NULL)
+  if (!is.null(catalog) && nrow(catalog) > 0L &&
+      "provider_identifiers" %in% names(catalog)) {
+    matches <- vapply(catalog$provider_identifiers, function(x) {
+      is.list(x) && identical(as.character(x$yahoo %||% NA_character_), ticker)
+    }, logical(1))
+    if (any(matches) && "market_calendar" %in% names(catalog)) {
+      return(as.character(catalog$market_calendar[[which(matches)[[1L]]]]))
+    }
+  }
+  c("CNH=X" = "FX_24_5", "000300.SS" = "XSHG")[[ticker]] %||% NA_character_
+}
+
+.yahoo_degraded_cache_cutoff <- function(calendar, as_of = as.Date(Sys.time(), tz = "UTC")) {
+  tz <- switch(calendar, FX_24_5 = "UTC", XSHG = "Asia/Shanghai", "UTC")
+  as.Date(as.POSIXct(as_of, tz = "UTC"), tz = tz)
+}
+
+.yahoo_degraded_cache_integrity_status <- function(ticker, local_path) {
+  audit_dir <- file.path(local_path, "_audits", "yahoo_recent_overlap")
+  paths <- list.files(audit_dir, pattern = "\\.json$", full.names = TRUE)
+  if (length(paths) == 0L) return("not_observed")
+  latest <- paths[which.max(file.info(paths)$mtime)]
+  audit <- tryCatch(jsonlite::read_json(latest, simplifyVector = FALSE), error = function(e) NULL)
+  if (is.null(audit) || !is.list(audit) || is.null(audit$instruments)) return("not_observed")
+  instrument <- Filter(function(x) identical(as.character(x$ticker %||% ""), ticker), audit$instruments)
+  if (length(instrument) == 0L) return("not_observed")
+  if (identical(instrument[[1L]]$status %||% "", "integrity_issue")) {
+    return("integrity_failed")
+  }
+  "clean_or_non_integrity"
+}
+
+.yahoo_degraded_cache_assessment <- function(ticker, registry_row, local_path,
+                                             as_of = as.Date(Sys.time(), tz = "UTC")) {
+  policy <- .yahoo_degraded_cache_policy(registry_row)
+  result <- list(
+    eligible = FALSE, reason = "degraded_cache_not_enabled",
+    last_completed_cached_date = as.Date(NA), cache_source = NA_character_,
+    staleness_days = NA_real_, max_staleness_days = policy$max_staleness_days,
+    integrity_status = "not_checked"
+  )
+  if (!policy$enabled) return(result)
+
+  cached <- tryCatch(
+    get_completed_local_quantmod_OHLC(ticker, src = "yahoo", local_path = local_path, as_of = as_of),
+    error = function(e) NULL
+  )
+  if (is.null(cached) || nrow(cached) == 0L) {
+    result$reason <- "cache_missing_or_empty"
+    return(result)
+  }
+  valid <- .quantmod_complete_ohlc_rows(cached)
+  if (length(valid) != nrow(cached) || !all(valid)) {
+    result$reason <- "cache_contains_invalid_ohlc"
+    result$integrity_status <- "integrity_failed"
+    return(result)
+  }
+  integrity_status <- .yahoo_degraded_cache_integrity_status(ticker, local_path)
+  result$integrity_status <- integrity_status
+  if (identical(integrity_status, "integrity_failed")) {
+    result$reason <- "cache_has_unresolved_integrity_finding"
+    return(result)
+  }
+  calendar <- .yahoo_degraded_cache_calendar(ticker)
+  cutoff <- .yahoo_degraded_cache_cutoff(calendar, as_of)
+  completed <- cached[date < cutoff]
+  if (nrow(completed) == 0L) {
+    result$reason <- "cache_has_no_completed_rows"
+    return(result)
+  }
+  last_date <- max(as.Date(completed$date), na.rm = TRUE)
+  staleness <- as.numeric(cutoff - last_date)
+  result$last_completed_cached_date <- last_date
+  result$staleness_days <- staleness
+  result$cache_source <- if ("source" %in% names(completed)) {
+    sources <- unique(as.character(completed$source))
+    if (length(sources) == 1L) sources[[1L]] else "mixed"
+  } else NA_character_
+  if (!is.finite(staleness) || staleness < 0 || staleness > policy$max_staleness_days) {
+    result$reason <- "cache_exceeds_max_staleness"
+    return(result)
+  }
+  result$eligible <- TRUE
+  result$reason <- "eligible"
+  result$integrity_status <- "local_ohlc_valid"
+  result
 }
 
 #' Get Yahoo Finance Registry File Path
@@ -381,10 +536,11 @@ get_yahoofinance_registry_file_path <- function(config_dir = NULL) {
 #' @return `data.table`.
 #' @export
 get_yahoofinance_registry <- function(registry_path = get_yahoofinance_registry_file_path()) {
-  .read_json_registry(
+  registry <- .read_json_registry(
     registry_path,
     empty_cols = c("yahoo_finance_ticker", "definition", "main_asset_type", "second_asset_type", "geography")
   )
+  .normalize_yahoofinance_registry_policy(registry, get_yahoofinance_seed_registry_path())
 }
 
 #' Get Yahoo Finance Seed Registry Path
@@ -399,28 +555,131 @@ get_yahoofinance_seed_registry_path <- function() {
   path
 }
 
+.yahoofinance_policy_columns <- c(
+  "degraded_cache_enabled", "degraded_cache_max_staleness_days"
+)
+
+.yahoofinance_seed_policy <- function(seed_path) {
+  seed <- .read_json_registry(
+    seed_path,
+    empty_cols = c("yahoo_finance_ticker", .yahoofinance_policy_columns)
+  )
+  keep <- !is.na(seed[["degraded_cache_enabled"]]) |
+    !is.na(seed[["degraded_cache_max_staleness_days"]])
+  seed[keep, c("yahoo_finance_ticker", .yahoofinance_policy_columns), with = FALSE]
+}
+
+.yahoofinance_policy_weakens_seed <- function(seed_row, runtime_row) {
+  seed_enabled <- isTRUE(as.logical(seed_row$degraded_cache_enabled[[1L]]))
+  runtime_enabled <- if (is.na(runtime_row$degraded_cache_enabled[[1L]])) {
+    NA
+  } else isTRUE(as.logical(runtime_row$degraded_cache_enabled[[1L]]))
+  seed_max <- suppressWarnings(as.numeric(seed_row$degraded_cache_max_staleness_days[[1L]]))
+  runtime_max <- suppressWarnings(as.numeric(runtime_row$degraded_cache_max_staleness_days[[1L]]))
+  (seed_enabled && !is.na(runtime_enabled) && !runtime_enabled) ||
+    (is.finite(seed_max) && is.finite(runtime_max) && runtime_max > seed_max)
+}
+
+.normalize_yahoofinance_registry_policy <- function(registry, seed_path) {
+  registry <- data.table::copy(data.table::as.data.table(registry))
+  for (nm in .yahoofinance_policy_columns) {
+    if (!nm %in% names(registry)) registry[, (nm) := NA]
+  }
+  seed_policy <- .yahoofinance_seed_policy(seed_path)
+  if (nrow(registry) == 0L || nrow(seed_policy) == 0L) return(registry[])
+  for (i in seq_len(nrow(seed_policy))) {
+    ticker <- seed_policy$yahoo_finance_ticker[[i]]
+    rows <- which(registry$yahoo_finance_ticker == ticker)
+    if (length(rows) == 0L) next
+    for (j in rows) {
+      runtime_row <- registry[j]
+      if (.yahoofinance_policy_weakens_seed(seed_policy[i], runtime_row)) {
+        stop(
+          "Yahoo Finance runtime registry weakens the tracked degraded-cache policy for ", ticker,
+          ". Restore the seed policy or remove the local policy fields so they can be projected safely.",
+          call. = FALSE
+        )
+      }
+      for (nm in .yahoofinance_policy_columns) {
+        if (is.na(registry[[nm]][[j]])) registry[[nm]][[j]] <- seed_policy[[nm]][[i]]
+      }
+    }
+  }
+  registry[]
+}
+
+#' Get Yahoo Finance Registry Migration Patch
+#'
+#' Show the seed-owned policy fields that would be added to an older external
+#' Yahoo Finance registry. The runtime registry is never modified. If
+#' `output_path` is supplied, the patch is written as JSON at that path.
+#'
+#' @param registry_path Runtime registry JSON path.
+#' @param seed_path Package seed registry JSON path.
+#' @param output_path Optional JSON path for the explicit migration patch.
+#'
+#' @return A `data.table` with ticker and policy fields.
+#' @export
+get_yahoofinance_registry_migration_patch <- function(
+    registry_path = get_yahoofinance_registry_file_path(),
+    seed_path = get_yahoofinance_seed_registry_path(), output_path = NULL) {
+  runtime <- .read_json_registry(
+    registry_path,
+    empty_cols = c("yahoo_finance_ticker", .yahoofinance_policy_columns)
+  )
+  seed_policy <- .yahoofinance_seed_policy(seed_path)
+  rows <- lapply(seq_len(nrow(seed_policy)), function(i) {
+    ticker <- seed_policy$yahoo_finance_ticker[[i]]
+    runtime_rows <- runtime[which(runtime$yahoo_finance_ticker == ticker)]
+    if (nrow(runtime_rows) == 0L) return(NULL)
+    if (.yahoofinance_policy_weakens_seed(seed_policy[i], runtime_rows[1L])) {
+      stop("Runtime policy weakens the tracked seed policy for ", ticker, call. = FALSE)
+    }
+    missing <- vapply(.yahoofinance_policy_columns, function(nm) {
+      is.na(runtime_rows[[nm]][[1L]])
+    }, logical(1))
+    if (!any(missing)) return(NULL)
+    out <- seed_policy[i]
+    keep <- c("yahoo_finance_ticker", .yahoofinance_policy_columns[missing])
+    out <- out[, keep, with = FALSE]
+    out
+  })
+  patch <- data.table::rbindlist(rows, use.names = TRUE, fill = TRUE)
+  if (!is.null(output_path)) .write_json_registry(patch, output_path)
+  patch[]
+}
+
 #' Validate Yahoo Finance Runtime Registry
 #'
-#' Compare fallback declarations in a runtime registry with the package-managed
-#' seed. Additional runtime-only ticker metadata is permitted; every seed
-#' fallback declaration must be present unchanged.
+#' Compare required ticker entries and fallback declarations in a runtime
+#' registry with the package-managed seed. Additional runtime-only ticker
+#' metadata is permitted. Seed entries with `required: true` must be present;
+#' every seed fallback declaration must be present unchanged. Missing seed-owned
+#' degraded-cache policy fields are projected by `get_yahoofinance_registry()`;
+#' explicitly weaker supplied values are invalid.
 #'
 #' @param registry_path Runtime registry JSON path.
 #' @param seed_path Package seed registry JSON path.
 #'
-#' @return A list with `valid`, `missing`, and `mismatched` data tables.
+#' @return A list with `valid`, `missing`, `mismatched`, and
+#'   `missing_required` data tables.
 #' @export
 validate_yahoofinance_registry <- function(registry_path = get_yahoofinance_registry_file_path(),
                                             seed_path = get_yahoofinance_seed_registry_path()) {
-  required <- c("yahoo_finance_ticker", "fallback_source", "fallback_ticker")
-  seed <- .read_json_registry(seed_path, empty_cols = required)
-  seed <- seed[!is.na(fallback_source) & nzchar(fallback_source)]
+  registry_columns <- c(
+    "yahoo_finance_ticker", "fallback_source", "fallback_ticker",
+    .yahoofinance_policy_columns
+  )
+  seed_all <- .read_json_registry(seed_path, empty_cols = c(registry_columns, "required"))
+  seed_required <- seed_all[required %in% TRUE, .(yahoo_finance_ticker)]
+  seed <- seed_all[!is.na(fallback_source) & nzchar(fallback_source)]
   runtime <- if (file.exists(registry_path)) {
-    .read_json_registry(registry_path, empty_cols = required)
+    .read_json_registry(registry_path, empty_cols = registry_columns)
   } else {
     data.table::data.table(yahoo_finance_ticker = character(), fallback_source = character(), fallback_ticker = character())
   }
-  runtime <- runtime[, ..required]
+  runtime <- runtime[, ..registry_columns]
+  missing_required <- seed_required[!runtime, on = "yahoo_finance_ticker"]
   missing <- seed[!runtime, on = "yahoo_finance_ticker"]
   matched <- seed[runtime, on = "yahoo_finance_ticker", nomatch = 0L, allow.cartesian = FALSE]
   mismatched <- matched[
@@ -428,7 +687,29 @@ validate_yahoofinance_registry <- function(registry_path = get_yahoofinance_regi
     .(yahoo_finance_ticker, fallback_source, fallback_ticker,
       runtime_fallback_source = i.fallback_source, runtime_fallback_ticker = i.fallback_ticker)
   ]
-  list(valid = nrow(missing) == 0L && nrow(mismatched) == 0L, missing = missing, mismatched = mismatched)
+  seed_policy <- .yahoofinance_seed_policy(seed_path)
+  policy_mismatched <- data.table::rbindlist(lapply(seq_len(nrow(seed_policy)), function(i) {
+    ticker <- seed_policy$yahoo_finance_ticker[[i]]
+    rows <- runtime[which(runtime$yahoo_finance_ticker == ticker)]
+    if (nrow(rows) == 0L || !.yahoofinance_policy_weakens_seed(seed_policy[i], rows[1L])) {
+      return(NULL)
+    }
+    data.table::data.table(
+      yahoo_finance_ticker = ticker,
+      runtime_degraded_cache_enabled = rows$degraded_cache_enabled[[1L]],
+      runtime_degraded_cache_max_staleness_days = rows$degraded_cache_max_staleness_days[[1L]],
+      seed_degraded_cache_enabled = seed_policy$degraded_cache_enabled[[i]],
+      seed_degraded_cache_max_staleness_days = seed_policy$degraded_cache_max_staleness_days[[i]]
+    )
+  }), fill = TRUE)
+  list(
+    valid = nrow(missing_required) == 0L && nrow(missing) == 0L &&
+      nrow(mismatched) == 0L && nrow(policy_mismatched) == 0L,
+    missing = missing,
+    mismatched = mismatched,
+    missing_required = missing_required,
+    policy_mismatched = policy_mismatched
+  )
 }
 
 #' Bootstrap Yahoo Finance Runtime Registry
@@ -454,7 +735,7 @@ bootstrap_yahoofinance_registry <- function(registry_path = get_yahoofinance_reg
   validation <- validate_yahoofinance_registry(registry_path, seed_path)
   if (!validation$valid) {
     stop(
-      "Yahoo Finance runtime registry is missing or has changed required fallback declarations. ",
+      "Yahoo Finance runtime registry is missing required entries or has changed fallback declarations. ",
       "Reinitialize it from the package seed or update the declarations manually.",
       call. = FALSE
     )
@@ -613,7 +894,7 @@ sync_all_yahoofinance_registry_data <- function(from = NULL,
     validation <- validate_yahoofinance_registry(registry_path)
     if (!validation$valid) {
       stop(
-        "Yahoo Finance runtime registry is missing or has changed required fallback declarations. ",
+        "Yahoo Finance runtime registry is missing required entries or has changed fallback declarations. ",
         "Restore the required entries from the package seed, or back up the existing file and ",
         "recreate it with bootstrap_yahoofinance_registry().",
         call. = FALSE
@@ -675,6 +956,17 @@ sync_all_yahoofinance_registry_data <- function(from = NULL,
           to = to,
           latest_local_date = latest_local_date,
           status = "success",
+          health = "healthy",
+          degraded = FALSE,
+          degraded_symbols = NA_character_,
+          last_completed_cached_date = .quantmod_latest_local_date(
+            ticker, src = src, interval = "1d", local_path = local_path
+          ),
+          cache_source = NA_character_,
+          cache_staleness_days = NA_real_,
+          cache_max_staleness_days = NA_real_,
+          fallback_error_class = NA_character_,
+          retry_guidance = NA_character_,
           updated = isTRUE(res$updated),
           n_rows = if (!is.null(res$n_rows)) res$n_rows else NA_integer_,
           n_new_rows = if (!is.null(res$n_new_rows)) res$n_new_rows else NA_integer_,
@@ -687,21 +979,38 @@ sync_all_yahoofinance_registry_data <- function(from = NULL,
         )
       },
       error = function(e) {
+        assessment <- .yahoo_degraded_cache_assessment(
+          ticker = ticker, registry_row = registry[i], local_path = local_path
+        )
+        degraded <- isTRUE(assessment$eligible)
+        primary_class <- e$primary_error_class %||% class(e)[[1L]]
+        fallback_class <- e$fallback_error_class %||% NA_character_
         data.table::data.table(
           yahoo_finance_ticker = ticker,
           from = ticker_from,
           to = to,
           latest_local_date = latest_local_date,
-          status = "error",
+          status = if (degraded) "degraded_cache" else "error",
+          health = if (degraded) "degraded" else "unhealthy",
+          degraded = degraded,
+          degraded_symbols = if (degraded) ticker else NA_character_,
+          last_completed_cached_date = assessment$last_completed_cached_date,
+          cache_source = assessment$cache_source,
+          cache_staleness_days = assessment$staleness_days,
+          cache_max_staleness_days = assessment$max_staleness_days,
+          fallback_error_class = fallback_class,
+          retry_guidance = if (degraded) {
+            "Primary and fallback failed; retry after the provider retry interval. No cache rows were changed."
+          } else NA_character_,
           updated = FALSE,
           n_rows = NA_integer_,
           n_new_rows = NA_integer_,
           fetch_method = NA_character_,
           fetch_attempts = if (!is.null(e$attempts)) e$attempts else NA_integer_,
-          primary_error = NA_character_,
-          primary_error_class = NA_character_,
+          primary_error = conditionMessage(e),
+          primary_error_class = primary_class,
           invalid_ohlc_rows = NA_integer_,
-          error = conditionMessage(e),
+          error = if (degraded) NA_character_ else conditionMessage(e),
           error_class = class(e)[[1L]]
         )
       }
@@ -715,6 +1024,14 @@ sync_all_yahoofinance_registry_data <- function(from = NULL,
     run_started_at = run_started_at,
     run_finished_at = run_finished_at
   )
+  degraded_rows <- which(!is.na(summary_dt$status) & summary_dt$status == "degraded_cache")
+  degraded_symbols <- unique(summary_dt[degraded_rows, yahoo_finance_ticker])
+  if (nrow(summary_dt) > 0L) {
+    degraded_symbol_text <- if (length(degraded_symbols)) {
+      paste(degraded_symbols, collapse = ",")
+    } else NA_character_
+    summary_dt[, degraded_symbols := degraded_symbol_text]
+  }
   .write_sync_run_log(
     source_id = "yahoofinance",
     summary = summary_dt,
